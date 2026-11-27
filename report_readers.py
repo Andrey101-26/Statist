@@ -3,6 +3,7 @@ import csv
 import io
 import os
 import re
+import shutil
 import subprocess
 import zipfile
 from decimal import Decimal, InvalidOperation
@@ -106,8 +107,9 @@ def photo_lines(data):
         image.thumbnail((2400, 2400))
         output = io.BytesIO()
         image.save(output, 'PNG')
-    if os.environ.get('STATIST_TESSERACT'):
-        return tesseract_lines(output.getvalue())
+    tesseract = os.environ.get('STATIST_TESSERACT') or shutil.which('tesseract')
+    if tesseract:
+        return tesseract_lines(output.getvalue(), tesseract)
     words, _ = ocr_engine()(output.getvalue(), text_score=0.40)
     entries = []
     for box, value, score in words or []:
@@ -121,20 +123,23 @@ def photo_lines(data):
     return [sorted(line) for _,line in groups]
 
 
-def tesseract_lines(data):
+def tesseract_lines(data, executable):
     """Group nearby words into cells, preserving the gaps between columns."""
     result = subprocess.run(
-        [os.environ['STATIST_TESSERACT'], 'stdin', 'stdout', '-l', 'rus+eng', '--psm', '6', 'tsv'],
+        [executable, 'stdin', 'stdout', '-l', 'eng+rus', '--psm', '6', 'tsv'],
         input=data, capture_output=True, timeout=30, check=True,
+        env={**os.environ, 'OMP_THREAD_LIMIT': '1'},
     )
     rows = {}
-    for word in csv.DictReader(result.stdout.decode('utf-8'), delimiter='\t'):
-        value = word['text'].strip()
-        if not value:
+    records = csv.reader(io.StringIO(result.stdout.decode('utf-8')), delimiter='\t', quoting=csv.QUOTE_NONE)
+    next(records, None)
+    for word in records:
+        if len(word) < 12 or word[0] != '5' or not word[11].strip():
             continue
-        x, y, width, height = (int(word[k]) for k in ('left','top','width','height'))
-        score = float(word['conf']) / 100
-        key = (word['block_num'],word['par_num'],word['line_num'])
+        value = word[11].strip()
+        x, y, width, height = map(int, word[6:10])
+        score = float(word[10]) / 100
+        key = tuple(word[2:5])
         rows.setdefault(key, []).append((x,y,width,height,value,score))
     lines = []
     for words in sorted(rows.values(), key=lambda row: min(v[1] for v in row)):
