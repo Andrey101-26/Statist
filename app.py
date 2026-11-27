@@ -20,6 +20,8 @@ from access_ui import TEMPLATES as ACCESS_TEMPLATES
 from catalogs import import_catalog, parse_csv
 from allocation import Planner, STRATEGIES
 from allocation_ui import TEMPLATES as ALLOCATION_TEMPLATES
+from report_import import setup_imports
+from report_import_ui import TEMPLATES as REPORT_IMPORT_TEMPLATES
 
 STATUSES = {'draft': 'Ожидает резерва', 'reserved': 'В резерве',
             'issued': 'Передана', 'cancelled': 'Отменена'}
@@ -30,7 +32,7 @@ def create_app(database=None, testing=False):
     app.config.update(TESTING=testing, MAX_CONTENT_LENGTH=64 * 1024,
                       PUBLIC_DEMO=os.environ.get('STATIST_PUBLIC_DEMO', '1') == '1',
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
-    app.jinja_loader = DictLoader(TEMPLATES | ACCESS_TEMPLATES | ALLOCATION_TEMPLATES)
+    app.jinja_loader = DictLoader(TEMPLATES | ACCESS_TEMPLATES | ALLOCATION_TEMPLATES | REPORT_IMPORT_TEMPLATES)
     store = Store(database or os.environ.get('STATIST_DATABASE') or
                   Path(__file__).parent / 'instance' / 'statist.sqlite3')
     app.extensions['store'] = store
@@ -38,15 +40,19 @@ def create_app(database=None, testing=False):
     app.extensions['access'] = access
     app.config['SECRET_KEY'] = os.environ.get('STATIST_SECRET_KEY') or store.session_secret()
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
+    setup_imports(app, store)
 
     @app.before_request
     def csrf_protection():
+        if request.endpoint == 'report_import' and request.method == 'POST':
+            request.max_content_length = 5 * 1024 * 1024 + 64 * 1024
+            request.max_form_parts = 700
         session.setdefault('csrf', secrets.token_hex(32))
         g.user = access.user(session.get('user_id')) if session.get('user_id') else None
         g.demo = bool(store.query('SELECT 1 FROM metadata WHERE key="demo" AND value="1"'))
         required = {'new_receipt': 'receipt', 'new_request': 'request',
                     'catalogs': 'catalog', 'catalog_template': 'catalog', 'accounts': 'accounts',
-                    'allocation': 'allocation'}
+                    'allocation': 'allocation', 'report_import': 'catalog'}
         permission = required.get(request.endpoint)
         if request.endpoint == 'change_request':
             permission = (request.view_args or {}).get('action', 'unknown')

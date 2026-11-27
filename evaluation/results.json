@@ -1,0 +1,78 @@
+{
+  "timestamp_utc": "2026-11-24T12:07:26.708914+00:00",
+  "source": "https://miloserdie-na-donu.ru/wp-content/uploads/2025/01/4_%D0%BA%D0%B2%D0%B0%D1%80%D1%82%D0%B0%D0%BB-2024.pdf",
+  "source_page": 4,
+  "source_period": "IV квартал 2024",
+  "limitation": "Объёмы опубликованные; склад, заявки и распределение модельные. Не история организации.",
+  "issued_requests": 100,
+  "issued_lines": 600,
+  "documents_checked": 100,
+  "safeguard_checks_passed": 3,
+  "balance_discrepancies": 0,
+  "median_http_cycle_ms": 103.18,
+  "p95_http_cycle_ms": 135.79,
+  "total_http_cycles_seconds": 10.6,
+  "timing_scope": "Локальный Flask test_client + SQLite; создание, резерв, выдача, документ. Без ввода человеком, браузера и сети.",
+  "stock": [
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Вода питьевая, 1,5 л",
+      "product_id": 2,
+      "unit": "бут.",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    },
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Мандарины",
+      "product_id": 1,
+      "unit": "кг",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    },
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Плавленый сыр",
+      "product_id": 5,
+      "unit": "кг",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    },
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Полотенца",
+      "product_id": 4,
+      "unit": "кг",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    },
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Соль",
+      "product_id": 3,
+      "unit": "кг",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    },
+    {
+      "warehouse": "Модельный склад",
+      "warehouse_id": 1,
+      "product": "Шоколадные конфеты",
+      "product_id": 6,
+      "unit": "кг",
+      "on_hand": 0,
+      "reserved": 0,
+      "available": 0
+    }
+  ]
+}
