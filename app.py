@@ -18,6 +18,8 @@ from ui import TEMPLATES
 from access import Access, ROLES, can
 from access_ui import TEMPLATES as ACCESS_TEMPLATES
 from catalogs import import_catalog, parse_csv
+from allocation import Planner, STRATEGIES
+from allocation_ui import TEMPLATES as ALLOCATION_TEMPLATES
 
 STATUSES = {'draft': 'Ожидает резерва', 'reserved': 'В резерве',
             'issued': 'Передана', 'cancelled': 'Отменена'}
@@ -28,7 +30,7 @@ def create_app(database=None, testing=False):
     app.config.update(TESTING=testing, MAX_CONTENT_LENGTH=64 * 1024,
                       PUBLIC_DEMO=os.environ.get('STATIST_PUBLIC_DEMO', '1') == '1',
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
-    app.jinja_loader = DictLoader(TEMPLATES | ACCESS_TEMPLATES)
+    app.jinja_loader = DictLoader(TEMPLATES | ACCESS_TEMPLATES | ALLOCATION_TEMPLATES)
     store = Store(database or os.environ.get('STATIST_DATABASE') or
                   Path(__file__).parent / 'instance' / 'statist.sqlite3')
     app.extensions['store'] = store
@@ -43,7 +45,8 @@ def create_app(database=None, testing=False):
         g.user = access.user(session.get('user_id')) if session.get('user_id') else None
         g.demo = bool(store.query('SELECT 1 FROM metadata WHERE key="demo" AND value="1"'))
         required = {'new_receipt': 'receipt', 'new_request': 'request',
-                    'catalogs': 'catalog', 'catalog_template': 'catalog', 'accounts': 'accounts'}
+                    'catalogs': 'catalog', 'catalog_template': 'catalog', 'accounts': 'accounts',
+                    'allocation': 'allocation'}
         permission = required.get(request.endpoint)
         if request.endpoint == 'change_request':
             permission = (request.view_args or {}).get('action', 'unknown')
@@ -168,8 +171,36 @@ def create_app(database=None, testing=False):
                         headers={'Content-Disposition': f'attachment; filename="{kind}-template.csv"'})
 
     def request_rows():
-        return store.query('SELECT r.*,w.name AS warehouse FROM requests r '
-                           'JOIN warehouses w ON w.id=r.warehouse_id ORDER BY r.id DESC')
+        rows = store.query('SELECT r.*,w.name AS warehouse,COALESCE(SUM(l.reserved_quantity),0) AS reserved, '
+                           'COALESCE(SUM(l.issued_quantity),0) AS issued, '
+                           'COALESCE(SUM(l.quantity-l.reserved_quantity-l.issued_quantity),0) AS remaining '
+                           'FROM requests r JOIN warehouses w ON w.id=r.warehouse_id '
+                           'LEFT JOIN request_lines l ON l.request_id=r.id GROUP BY r.id ORDER BY r.id DESC')
+        for row in rows:
+            row['label'] = store.request_label(row)
+        return rows
+
+    @app.route('/allocation', methods=['GET', 'POST'])
+    def allocation():
+        plan, error = None, None
+        warehouses = store.catalog('warehouses')
+        selected = request.form.get('warehouse', str(warehouses[0]['id']) if warehouses else '')
+        strategy = request.form.get('strategy', 'fifo')
+        if request.method == 'POST':
+            try:
+                planner = Planner(store)
+                if request.form.get('action') == 'confirm':
+                    count = planner.confirm(request.form.get('token', ''), g.user['username'])
+                    flash(f'План подтверждён. Резерв обновлён для заявок: {count}.', 'success')
+                    return redirect(url_for('requests'))
+                plan = planner.preview(int(selected), strategy, g.user['username'])
+            except DomainError as exc:
+                error = str(exc)
+            except ValueError:
+                error = 'Выберите склад.'
+        return render_template('allocation.html', title='Распределение помощи', section='allocation',
+                               warehouses=warehouses, strategies=STRATEGIES, selected=selected,
+                               strategy=strategy, plan=plan, error=error), 422 if error else 200
 
     @app.get('/healthz')
     def health():
@@ -207,7 +238,8 @@ def create_app(database=None, testing=False):
                 warehouse = int(request.form.get('warehouse', ''))
                 if kind == 'request':
                     request_id = store.create_request(warehouse, request.form.get('party', ''), lines,
-                                                      token, request.form.get('note', ''), actor=g.user['username'])
+                                                      token, request.form.get('note', ''), actor=g.user['username'],
+                                                      priority=int(request.form.get('priority', '2')))
                     flash('Заявка создана. Проверьте состав и зарезервируйте товары.', 'success')
                     return redirect(url_for('request_detail', request_id=request_id))
                 receipt_id = store.receive(warehouse, request.form.get('party', ''), lines, token,
@@ -279,9 +311,9 @@ def create_app(database=None, testing=False):
         r = store.request(request_id)
         if not r:
             abort(404)
-        if r['status'] != 'issued':
+        if not r['issued']:
             abort(409, 'Лист передачи доступен после подтверждения фактической передачи.')
-        issued_at = next(e['created_at'] for e in r['events'] if e['action'] == 'Передача помощи')
+        issued_at = r['dispatches'][-1]['created_at']
         return render_template('document.html', title='Лист передачи', section='requests', r=r,
                                issued_at=issued_at)
 

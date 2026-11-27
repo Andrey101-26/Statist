@@ -20,6 +20,7 @@ PERMISSIONS = {
     'cancel': {'coordinator'},
     'catalog': {'coordinator'},
     'accounts': {'coordinator'},
+    'allocation': {'coordinator'},
 }
 
 SCHEMA = '''

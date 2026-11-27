@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE,
     warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
     destination TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 2 CHECK(priority IN (1,2,3)),
     status TEXT NOT NULL DEFAULT 'draft'
         CHECK(status IN ('draft','reserved','issued','cancelled')),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')));
@@ -27,12 +28,18 @@ CREATE TABLE IF NOT EXISTS request_lines (
     request_id INTEGER NOT NULL REFERENCES requests(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     quantity INTEGER NOT NULL CHECK(quantity > 0),
+    reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(reserved_quantity>=0),
+    issued_quantity INTEGER NOT NULL DEFAULT 0 CHECK(issued_quantity>=0),
+    CHECK(reserved_quantity+issued_quantity<=quantity),
     PRIMARY KEY(request_id, product_id));
 CREATE TABLE IF NOT EXISTS receipts (
     id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE,
     warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
     source TEXT NOT NULL, created_at TEXT NOT NULL
         DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')));
+CREATE TABLE IF NOT EXISTS dispatches (
+    id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES requests(id),
+    actor TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')));
 CREATE TABLE IF NOT EXISTS movements (
     id INTEGER PRIMARY KEY,
     warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
@@ -40,14 +47,19 @@ CREATE TABLE IF NOT EXISTS movements (
     quantity INTEGER NOT NULL CHECK(quantity != 0),
     receipt_id INTEGER REFERENCES receipts(id),
     request_id INTEGER REFERENCES requests(id),
-    CHECK((receipt_id IS NOT NULL AND request_id IS NULL AND quantity > 0)
-       OR (receipt_id IS NULL AND request_id IS NOT NULL AND quantity < 0)),
-    UNIQUE(receipt_id, product_id), UNIQUE(request_id, product_id));
+    dispatch_id INTEGER REFERENCES dispatches(id),
+    CHECK((receipt_id IS NOT NULL AND request_id IS NULL AND dispatch_id IS NULL AND quantity > 0)
+       OR (receipt_id IS NULL AND request_id IS NOT NULL AND dispatch_id IS NOT NULL AND quantity < 0)),
+    UNIQUE(receipt_id, product_id), UNIQUE(dispatch_id, product_id));
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, request_id INTEGER REFERENCES requests(id),
     action TEXT NOT NULL, details TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')));
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS allocation_plans (
+    token TEXT PRIMARY KEY, warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+    strategy TEXT NOT NULL, actor TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)));
 CREATE INDEX IF NOT EXISTS movements_stock ON movements(warehouse_id, product_id);
 """
 
@@ -58,6 +70,37 @@ class Store:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.executescript(SCHEMA)
+        self._upgrade()
+
+    def _upgrade(self):
+        """Preserve v0.2 stock, reservations and deliveries in one migration transaction."""
+        with self.connection(write=True) as db:
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(request_lines)')}
+            if 'reserved_quantity' not in columns:
+                db.execute('ALTER TABLE request_lines ADD COLUMN reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(reserved_quantity>=0)')
+                db.execute('ALTER TABLE request_lines ADD COLUMN issued_quantity INTEGER NOT NULL DEFAULT 0 CHECK(issued_quantity>=0)')
+                db.execute("UPDATE request_lines SET reserved_quantity=quantity WHERE request_id IN (SELECT id FROM requests WHERE status='reserved')")
+                db.execute("UPDATE request_lines SET issued_quantity=quantity WHERE request_id IN (SELECT id FROM requests WHERE status='issued')")
+            if 'priority' not in {r['name'] for r in db.execute('PRAGMA table_info(requests)')}:
+                db.execute('ALTER TABLE requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 2 CHECK(priority IN (1,2,3))')
+            if 'dispatch_id' not in {r['name'] for r in db.execute('PRAGMA table_info(movements)')}:
+                db.execute("INSERT INTO dispatches(id,request_id,actor,created_at) SELECT DISTINCT m.request_id,m.request_id,'legacy',"
+                           "COALESCE((SELECT MAX(created_at) FROM events e WHERE e.request_id=m.request_id AND e.action='Передача помощи'),strftime('%Y-%m-%d %H:%M:%S','now')) "
+                           'FROM movements m WHERE m.request_id IS NOT NULL')
+                start = SCHEMA.index('CREATE TABLE IF NOT EXISTS movements (')
+                end = SCHEMA.index('CREATE TABLE IF NOT EXISTS events', start)
+                db.execute(SCHEMA[start:end].strip().replace('IF NOT EXISTS movements', 'movements_v2'))
+                db.execute('INSERT INTO movements_v2(id,warehouse_id,product_id,quantity,receipt_id,request_id,dispatch_id) '
+                           'SELECT id,warehouse_id,product_id,quantity,receipt_id,request_id,request_id FROM movements')
+                db.execute('DROP TABLE movements')
+                db.execute('ALTER TABLE movements_v2 RENAME TO movements')
+                db.execute('CREATE INDEX movements_stock ON movements(warehouse_id,product_id)')
+            # Older databases cannot acquire a table-level CHECK via ALTER TABLE.
+            for operation in ('INSERT', 'UPDATE'):
+                db.execute(f'''CREATE TRIGGER IF NOT EXISTS request_line_guard_{operation.lower()}
+                    BEFORE {operation} ON request_lines
+                    WHEN NEW.reserved_quantity+NEW.issued_quantity>NEW.quantity
+                    BEGIN SELECT RAISE(ABORT,'Allocation exceeds requested quantity'); END''')
 
     @contextmanager
     def connection(self, write=False):
@@ -126,9 +169,9 @@ class Store:
     def _balance(db, warehouse, product):
         on_hand = db.execute('SELECT COALESCE(SUM(quantity),0) FROM movements '
                              'WHERE warehouse_id=? AND product_id=?', (warehouse, product)).fetchone()[0]
-        reserved = db.execute('SELECT COALESCE(SUM(l.quantity),0) FROM request_lines l '
+        reserved = db.execute('SELECT COALESCE(SUM(l.reserved_quantity),0) FROM request_lines l '
                               'JOIN requests r ON r.id=l.request_id WHERE '
-                              'r.warehouse_id=? AND l.product_id=? AND r.status="reserved"',
+                              'r.warehouse_id=? AND l.product_id=?',
                               (warehouse, product)).fetchone()[0]
         return on_hand, reserved
 
@@ -161,22 +204,24 @@ class Store:
                                           'позиции': lines, 'оператор': actor})
             return receipt_id
 
-    def create_request(self, warehouse, destination, lines, code, note='', actor=None):
+    def create_request(self, warehouse, destination, lines, code, note='', actor=None, priority=2):
         destination = self._text(destination, 'Получатель или пункт передачи')
         code = self._text(code, 'Идентификатор заявки', 64)
         if len(note) > 500:
             raise DomainError('Примечание должно содержать не более 500 символов.')
+        if type(priority) is not int or priority not in (1,2,3):
+            raise DomainError('Выберите приоритет: низкий, обычный или высокий.')
         with self.connection(write=True) as db:
             existing = db.execute('SELECT id FROM requests WHERE code=?', (code,)).fetchone()
             if existing:
                 return existing['id']
             self._warehouse(db, warehouse)
             lines = self._lines(db, lines)
-            request_id = db.execute('INSERT INTO requests(code,warehouse_id,destination,note) '
-                                    'VALUES(?,?,?,?)', (code, warehouse, destination, note.strip())).lastrowid
-            db.executemany('INSERT INTO request_lines VALUES(?,?,?)',
+            request_id = db.execute('INSERT INTO requests(code,warehouse_id,destination,note,priority) '
+                                    'VALUES(?,?,?,?,?)', (code, warehouse, destination, note.strip(), priority)).lastrowid
+            db.executemany('INSERT INTO request_lines(request_id,product_id,quantity) VALUES(?,?,?)',
                            [(request_id, product, quantity) for product, quantity in lines.items()])
-            self._event(db, 'Создание заявки', {'получатель': destination, 'оператор': actor}, request_id)
+            self._event(db, 'Создание заявки', {'получатель': destination, 'оператор': actor, 'приоритет': priority}, request_id)
             return request_id
 
     def request(self, request_id):
@@ -191,10 +236,26 @@ class Store:
                                     'JOIN products p ON p.id=l.product_id WHERE request_id=?', (request_id,)):
                 on_hand, reserved = self._balance(db, result['warehouse_id'], line['product_id'])
                 available = on_hand-reserved
+                remaining = line['quantity'] - line['reserved_quantity'] - line['issued_quantity']
                 result['lines'].append(dict(line, available=available,
-                    shortage=max(0, line['quantity']-available) if result['status']=='draft' else 0))
+                    remaining=remaining, shortage=max(0, remaining-available)))
         result['events'] = self.query('SELECT * FROM events WHERE request_id=? ORDER BY id', (request_id,))
+        result['dispatches'] = self.query('SELECT * FROM dispatches WHERE request_id=? ORDER BY id', (request_id,))
+        result['reserved'] = sum(l['reserved_quantity'] for l in result['lines'])
+        result['issued'] = sum(l['issued_quantity'] for l in result['lines'])
+        result['remaining'] = sum(l['remaining'] for l in result['lines'])
+        result['label'] = self.request_label(result)
         return result
+
+    @staticmethod
+    def request_label(row):
+        if row['status'] == 'cancelled':
+            return 'Отменена (часть передана)' if row.get('issued', 0) else 'Отменена'
+        if row['status'] == 'issued':
+            return 'Передана'
+        if row['status'] == 'reserved':
+            return 'Частичный резерв' if row.get('remaining', 0) else 'В резерве'
+        return 'Частично передана' if row.get('issued', 0) else 'Ожидает резерва'
 
     def transition(self, request_id, action, actor=None):
         with self.connection(write=True) as db:
@@ -204,25 +265,40 @@ class Store:
             status = request['status']
             lines = db.execute('SELECT l.*,p.name FROM request_lines l JOIN products p '
                                'ON p.id=l.product_id WHERE request_id=?', (request_id,)).fetchall()
-            if action == 'reserve' and status == 'draft':
+            if action == 'reserve' and status in ('draft', 'reserved'):
                 deficits = []
-                for line in lines:
+                pending = [(line, line['quantity']-line['reserved_quantity']-line['issued_quantity']) for line in lines]
+                if not any(quantity for _, quantity in pending):
+                    raise DomainError('Весь состав заявки уже зарезервирован или передан.')
+                for line, quantity in pending:
                     on_hand, reserved = self._balance(db, request['warehouse_id'], line['product_id'])
-                    if on_hand-reserved < line['quantity']:
-                        deficits.append(f'{line["name"]}: не хватает {line["quantity"]-(on_hand-reserved)}')
+                    if on_hand-reserved < quantity:
+                        deficits.append(f'{line["name"]}: не хватает {quantity-(on_hand-reserved)}')
                 if deficits:
                     raise DomainError('Резерв не создан. ' + '; '.join(deficits) + '.')
+                for line, quantity in pending:
+                    db.execute('UPDATE request_lines SET reserved_quantity=reserved_quantity+? WHERE request_id=? AND product_id=?',
+                               (quantity, request_id, line['product_id']))
                 new_status, title = 'reserved', 'Резервирование'
             elif action == 'issue' and status == 'reserved':
+                if not any(line['reserved_quantity'] for line in lines):
+                    raise DomainError('Нет зарезервированных товаров для передачи.')
+                dispatch = db.execute('INSERT INTO dispatches(request_id,actor) VALUES(?,?)', (request_id, actor)).lastrowid
                 for line in lines:
+                    quantity = line['reserved_quantity']
+                    if not quantity:
+                        continue
                     on_hand, reserved = self._balance(db, request['warehouse_id'], line['product_id'])
                     if on_hand < reserved:
                         raise DomainError('Остатки не согласованы с резервами. Выдача остановлена.')
-                    db.execute('INSERT INTO movements(warehouse_id,product_id,quantity,request_id) '
-                               'VALUES(?,?,?,?)', (request['warehouse_id'], line['product_id'],
-                                                   -line['quantity'], request_id))
-                new_status, title = 'issued', 'Передача помощи'
+                    db.execute('INSERT INTO movements(warehouse_id,product_id,quantity,request_id,dispatch_id) '
+                               'VALUES(?,?,?,?,?)', (request['warehouse_id'], line['product_id'], -quantity, request_id, dispatch))
+                    db.execute('UPDATE request_lines SET issued_quantity=issued_quantity+reserved_quantity,reserved_quantity=0 '
+                               'WHERE request_id=? AND product_id=?', (request_id, line['product_id']))
+                complete = all(line['issued_quantity']+line['reserved_quantity'] == line['quantity'] for line in lines)
+                new_status, title = ('issued' if complete else 'draft'), 'Передача помощи'
             elif action == 'cancel' and status in ('draft', 'reserved'):
+                db.execute('UPDATE request_lines SET reserved_quantity=0 WHERE request_id=?', (request_id,))
                 new_status, title = 'cancelled', 'Отмена заявки'
             else:
                 raise DomainError('Действие недоступно для текущего статуса заявки. Обновите страницу.')

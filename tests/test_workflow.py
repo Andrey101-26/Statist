@@ -187,6 +187,31 @@ class WebTests(unittest.TestCase):
         self.assertEqual(rows[0][-1], 'Доступно')
         self.assertTrue(all(int(row[3])-int(row[4]) == int(row[5]) for row in rows[1:]))
 
+    def test_allocation_http_preview_confirm_and_partial_document(self):
+        response = self.client.post('/allocation', data={'csrf': self.csrf, 'action': 'preview',
+                                                         'warehouse': '1', 'strategy': 'proportional'})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Подтвердить план и резерв', response.get_data(as_text=True))
+        token = self.store.query('SELECT token FROM allocation_plans ORDER BY rowid DESC LIMIT 1')[0]['token']
+        response = self.client.post('/allocation', data={'csrf': self.csrf, 'action': 'confirm', 'token': token})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.store.request(2)['label'], 'Частичный резерв')
+        self.client.post('/requests/2/issue', data={'csrf': self.csrf})
+        r = self.store.request(2)
+        self.assertEqual(r['status'], 'draft')
+        self.assertEqual(next(l['issued_quantity'] for l in r['lines'] if l['product_id'] == 4), 15)
+        response = self.client.get('/requests/2/document')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Всего передано', response.get_data(as_text=True))
+        self.assertEqual(self.client.get('/requests/2').status_code, 200)
+
+    def test_fractional_quantity_is_rejected_without_rounding(self):
+        before = self.store.inventory()
+        response = self.client.post('/receipts/new', data={'csrf': self.csrf, 'token': 'fraction',
+            'warehouse': '1', 'party': 'Модельный сбор', 'q_1': '1,5'})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.store.inventory(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

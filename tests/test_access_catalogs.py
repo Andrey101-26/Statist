@@ -38,7 +38,7 @@ class AccessAndImportTests(unittest.TestCase):
         client, csrf = self.client_for(None)
         self.assertEqual(client.get('/').status_code, 200)
         self.assertNotIn('Подтвердить передачу', client.get('/requests/1').get_data(as_text=True))
-        for path in ('/requests/1/issue', '/requests/1/cancel', '/requests/new', '/receipts/new', '/accounts', '/catalogs'):
+        for path in ('/requests/1/issue', '/requests/1/cancel', '/requests/new', '/receipts/new', '/accounts', '/catalogs', '/allocation'):
             self.assertEqual(client.post(path, data={'csrf': csrf}).status_code, 403)
         self.assertEqual(self.store.request(1)['status'], 'reserved')
         self.assertEqual(client.get('/receipts/new').status_code, 302)
@@ -56,7 +56,7 @@ class AccessAndImportTests(unittest.TestCase):
         self.assertEqual(observer.post('/requests/1/issue', data={'csrf': token}).status_code, 403)
         worker, token = self.client_for(self.make_user('warehouse'))
         self.assertEqual(worker.get('/receipts/new').status_code, 200)
-        for path in ('/requests/new', '/requests/2/reserve', '/requests/1/cancel', '/catalogs', '/accounts'):
+        for path in ('/requests/new', '/requests/2/reserve', '/requests/1/cancel', '/catalogs', '/accounts', '/allocation'):
             self.assertEqual(worker.post(path, data={'csrf': token}).status_code, 403)
         self.assertEqual(worker.post('/requests/1/issue', data={'csrf': token}).status_code, 302)
         self.assertEqual(self.store.request(1)['status'], 'issued')
